@@ -18,19 +18,23 @@ telemetry to DynamoDB and sends an SNS and/or Slack alert.
 
 ![Inspection demo: a good part passes, an out-of-spec scratched part fails and uploads](docs/demo.gif)
 
-*Two still frames (5 seconds each) of `src/edge/pipeline.py` on synthetic
-frames: a 40 x 30 mm part passes (green outline, mm readout), then a 43 x
-30 mm part with a scratch fails (red outline, heat map on the scratch,
-dimensional + surface reasons). The terminal panel shows the pipeline log:
-the annotated JPEG is encoded with `cv2.imencode`, uploaded to S3 with
-metadata `measured_mm=43.09x30.09`, `defect_type=dimensional+surface`,
-`anomaly_score=0.816`, and the PASS part makes no upload.*
+*Short animation (about 7 seconds) of `src/edge/pipeline.py` on synthetic
+frames. First a scan line moves over a 40 x 30 mm part. The green outline,
+mm readout and `PASS` verdict fade in, and the terminal panel adds the
+measurement line. Nothing is uploaded. Then the scan line moves over a 43 x
+30 mm part with a scratch. The red outline, the heat map on the scratch and
+the `FAIL` verdict appear, with the dimensional + surface reasons. The
+terminal panel then adds the upload lines one by one: the annotated JPEG is
+encoded with `cv2.imencode`, uploaded to S3 with metadata
+`measured_mm=43.09x30.09`, `defect_type=dimensional+surface`,
+`anomaly_score=0.816`, and the `PutObject` call is logged.*
 
 The demo has no camera and no AWS account. The ONNX scratch detector is a
 small synthetic model built by `scripts/make_demo.py`, and the S3 client is a
 local stub that records the `put_object` call and logs it. The pipeline,
-metrology, detector and cloud client code is the real code. The GIF shows two
-still frames, not a live recording. Rebuild it with `python scripts/make_demo.py`.
+metrology, detector and cloud client code is the real code. The GIF is an
+animation built from synthetic frames, not a camera recording. Rebuild it with
+`python scripts/make_demo.py`.
 
 ## Architecture
 
@@ -95,7 +99,7 @@ visual-metrology-inspector/
 │   ├── calibration_boards/        checkerboard images for camera calibration
 │   └── sample_parts/              good and defective part images / videos
 ├── docs/
-│   ├── demo.gif                   README demo: two still frames (built by scripts/make_demo.py)
+│   ├── demo.gif                   README demo animation (built by scripts/make_demo.py)
 │   ├── architecture.svg           architecture diagram for the README
 │   └── architecture.excalidraw    editable Excalidraw source of the diagram
 ├── src/
