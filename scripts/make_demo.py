@@ -42,19 +42,21 @@ from edge.pipeline import Inspector, load_thresholds  # noqa: E402
 
 SCALE = 10.0  # pixels per mm
 FRAME_W, FRAME_H = 1280, 720
-PANEL_H = 120
-OUT_W, OUT_H = 720, 405
+OUT_W, OUT_H = 420, 236  # annotated frame in the GIF
+PANEL_H = 88  # terminal panel in the GIF
 FPS = 10
+SCENE_FRAMES = 50  # 5 seconds per scene, 2 scenes = 10 seconds
+COLORS = 12
 
 LOG_LINES: List[str] = []
 
 
 class _Collect(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
-        text = record.getMessage()
-        if len(text) > 70:
-            text = text[:67] + "..."
-        LOG_LINES.append(f"{record.name}: {text}")
+        line = f"{record.name}: {record.getMessage()}"
+        if len(line) > 52:
+            line = line[:49] + "..."
+        LOG_LINES.append(line)
 
 
 def build_scratch_model(path: Path) -> None:
@@ -162,30 +164,19 @@ def draw_part(
     return frame
 
 
-def render_panel(annotated: np.ndarray, lines: List[str], elapsed: float = 0.0) -> np.ndarray:
+def render_panel(annotated: np.ndarray, lines: List[str]) -> np.ndarray:
     """Annotated frame (scaled) above a terminal panel with the last log lines."""
     small = cv2.resize(annotated, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
     panel = np.full((PANEL_H, OUT_W, 3), (24, 24, 24), np.uint8)
     cv2.line(panel, (0, 0), (OUT_W, 0), (70, 70, 70), 1)
-    # Recording timecode so the GIF reads as a live screen capture.
-    cv2.circle(panel, (OUT_W - 122, 13), 5, (60, 60, 230), -1)
-    cv2.putText(
-        panel,
-        f"REC  {int(elapsed // 60):02d}:{elapsed % 60:04.1f}",
-        (OUT_W - 110, 18),
-        cv2.FONT_HERSHEY_PLAIN,
-        0.95,
-        (200, 200, 200),
-        1,
-        cv2.LINE_AA,
-    )
-    y = 40
-    for line in lines[-6:]:
-        color = (150, 230, 150) if "PASS" in line or "uploaded" in line or "PutObject" in line else (200, 200, 200)
+    y = 22
+    for line in lines[-4:]:
+        green = "PASS" in line or "uploaded" in line or "PutObject" in line
+        color = (150, 230, 150) if green else (200, 200, 200)
         if "FAIL" in line and "PASS" not in line:
             color = (120, 150, 250)
-        cv2.putText(panel, line, (10, y), cv2.FONT_HERSHEY_PLAIN, 0.95, color, 1, cv2.LINE_AA)
-        y += 22
+        cv2.putText(panel, line, (6, y), cv2.FONT_HERSHEY_PLAIN, 0.8, color, 1, cv2.LINE_AA)
+        y += 16
     return np.vstack([small, panel])
 
 
@@ -198,8 +189,7 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     logging.getLogger("edge.calibration").setLevel(logging.WARNING)
-    handler = _Collect()
-    logging.getLogger().addHandler(handler)
+    logging.getLogger().addHandler(_Collect())
     logger = logging.getLogger("demo.run")
 
     camera = load_camera_model(ROOT / "configs" / "camera_matrix.yaml")
@@ -234,11 +224,11 @@ def main() -> None:
 
         frames: List[np.ndarray] = []
         scenes = [
-            # (width_mm, height_mm, scratch, label, frames)
-            (40.0, 30.0, False, "good part", 50),
-            (43.0, 30.0, True, "out-of-spec part with scratch", 50),
+            # (width_mm, height_mm, scratch, label)
+            (40.0, 30.0, False, "good part"),
+            (43.0, 30.0, True, "out-of-spec part with scratch"),
         ]
-        for width_mm, height_mm, scratch, label, count in scenes:
+        for width_mm, height_mm, scratch, label in scenes:
             raw = draw_part(width_mm, height_mm, scratch)
             logging.disable(logging.INFO)
             for _ in range(3):  # fill caches before recording
@@ -249,10 +239,9 @@ def main() -> None:
             result, annotated = inspector.process_frame(raw)
             verdict = "PASS" if result.passed else "FAIL"
             logger.info(
-                "%s: %s %s %.2f x %.2f mm type=%s score=%s",
+                "%s: %s %.2f x %.2f mm type=%s score=%s",
                 label,
                 verdict,
-                result.inspection_id,
                 result.measurements_mm["width"],
                 result.measurements_mm["height"],
                 result.defect_type,
@@ -263,14 +252,11 @@ def main() -> None:
                 f"{result.measurements_mm['height']:.2f} mm, type={result.defect_type}, "
                 f"score={result.anomaly_score}, uploads={len(s3.calls)}"
             )
-            lines = list(LOG_LINES)
-            for i in range(count):
-                # Show the log lines one at a time, then hold the full panel.
-                shown = lines[: 1 + i // 7]
-                frames.append(render_panel(annotated, shown, (len(frames)) / FPS))
+            image = render_panel(annotated, list(LOG_LINES))
+            frames.extend([image] * SCENE_FRAMES)
 
     rgb = [Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) for f in frames]
-    pal = [im.quantize(colors=128, method=Image.Quantize.MEDIANCUT) for im in rgb]
+    pal = [im.quantize(colors=COLORS, method=Image.Quantize.MEDIANCUT) for im in rgb]
     pal[0].save(
         out_path,
         save_all=True,
