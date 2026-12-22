@@ -1,0 +1,25 @@
+# Dimensional tolerances and defect cut-offs for one inspected part.
+# All lengths are in millimetres, areas in square millimetres.
+
+units: mm
+
+# Measured features are "width", "height" and "area".
+# A feature passes when |measured - nominal| <= tolerance.
+features:
+  width:
+    nominal: 40.0
+    tolerance: 0.5
+  height:
+    nominal: 30.0
+    tolerance: 0.5
+
+anomaly:
+  # Score above this value marks the part as defective.
+  # For an ONNX classifier this is a probability in [0, 1].
+  # For PatchCore it is the distance threshold set during training.
+  score_threshold: 0.65
+
+inspection:
+  min_area_mm2: 50.0             # ignore smaller blobs (noise, dust)
+  fail_on_dimensional: true      # a tolerance failure fails the part
+  fail_on_anomaly: true          # an anomaly above the cut-off fails the part
