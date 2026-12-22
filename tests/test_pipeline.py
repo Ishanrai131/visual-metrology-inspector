@@ -202,3 +202,112 @@ def test_annotate_draws_heatmap_inside_box():
     )
     assert np.any(annotated[100:150, 100:180] != frame[100:150, 100:180])
     assert np.array_equal(annotated[400:480, 400:640], frame[400:480, 400:640])
+
+
+# --- cloud reporting on failure only ---------------------------------------
+
+
+class FakeCloud:
+    bucket = "metrology-defect-captures-test"
+
+    def __init__(self):
+        self.uploads = []
+
+    def upload_defect_image(self, image_bytes, telemetry):
+        self.uploads.append((image_bytes, telemetry))
+        return f"defects/{telemetry.inspection_id}.jpg"
+
+
+def test_pass_frames_are_not_uploaded():
+    cloud = FakeCloud()
+    inspector = Inspector(
+        camera=camera_model(),
+        thresholds=thresholds(),
+        detector=FakeDetector(score=0.1, is_defect=False),
+        cloud=cloud,
+        pixels_per_mm=SCALE,
+    )
+    result, _ = inspector.process_frame(bgr_rectangle())
+    assert result.passed is True
+    assert cloud.uploads == []
+
+
+def test_anomaly_fail_uploads_telemetry():
+    cloud = FakeCloud()
+    inspector = Inspector(
+        camera=camera_model(),
+        thresholds=thresholds(),
+        detector=FakeDetector(score=0.9, is_defect=True),
+        cloud=cloud,
+        pixels_per_mm=SCALE,
+    )
+    result, _ = inspector.process_frame(bgr_rectangle())
+
+    assert result.passed is False
+    assert result.defect_type == "surface"
+    assert result.image_key == f"defects/{result.inspection_id}.jpg"
+    assert len(cloud.uploads) == 1
+    image_bytes, telemetry = cloud.uploads[0]
+    # The annotated frame was encoded in memory as JPEG.
+    assert image_bytes[:2] == b"\xff\xd8"
+    assert telemetry.status == "FAIL"
+    assert telemetry.defect_type == "surface"
+    assert telemetry.anomaly_score == pytest.approx(0.9)
+    assert telemetry.part_id == "part"
+    meta = telemetry.to_s3_metadata()
+    assert meta["measured_mm"] == "20.09x12.09"
+    assert meta["defect_type"] == "surface"
+    assert meta["anomaly_score"] == "0.9000"
+
+
+def test_dimensional_fail_uploads_dimensional_telemetry():
+    cloud = FakeCloud()
+    strict = thresholds()
+    strict["features"]["width"]["target_mm"] = 40.0  # part measures about 20.1 mm
+    inspector = Inspector(
+        camera=camera_model(), thresholds=strict, cloud=cloud, pixels_per_mm=SCALE
+    )
+    result, _ = inspector.process_frame(bgr_rectangle())
+
+    assert result.passed is False
+    assert result.defect_type == "dimensional"
+    assert len(cloud.uploads) == 1
+    telemetry = cloud.uploads[0][1]
+    assert telemetry.defect_type == "dimensional"
+    assert telemetry.anomaly_score is None
+    assert telemetry.to_s3_metadata()["anomaly_score"] == ""
+    assert "width" in telemetry.to_s3_metadata()["reasons"]
+
+
+def test_dimensional_and_surface_fail_has_both_types():
+    cloud = FakeCloud()
+    strict = thresholds()
+    strict["features"]["width"]["target_mm"] = 40.0
+    inspector = Inspector(
+        camera=camera_model(),
+        thresholds=strict,
+        detector=FakeDetector(score=0.9, is_defect=True),
+        cloud=cloud,
+        pixels_per_mm=SCALE,
+    )
+    result, _ = inspector.process_frame(bgr_rectangle())
+    assert result.defect_type == "dimensional+surface"
+    assert cloud.uploads[0][1].to_s3_metadata()["defect_type"] == "dimensional+surface"
+
+
+def test_cloud_error_does_not_stop_the_loop():
+    class BrokenCloud(FakeCloud):
+        def upload_defect_image(self, image_bytes, telemetry):
+            raise RuntimeError("network down")
+
+    inspector = Inspector(
+        camera=camera_model(),
+        thresholds=thresholds(),
+        detector=FakeDetector(score=0.9, is_defect=True),
+        cloud=BrokenCloud(),
+        pixels_per_mm=SCALE,
+    )
+    result, annotated = inspector.process_frame(bgr_rectangle())
+    assert result.passed is False
+    assert result.image_key is None
+    assert annotated.shape == undistort(bgr_rectangle(), camera_model()).shape
