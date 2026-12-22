@@ -1,9 +1,14 @@
-"""Build docs/demo.gif: two still frames (5 seconds each) of a synthetic run.
+"""Build docs/demo.gif: a short synthetic animation of the inspection pipeline.
 
 No camera and no AWS account are needed. The script draws a bright part on a
 dark frame, runs the real edge pipeline (undistort, minAreaRect metrology,
-ONNX anomaly detector, heat map overlay, FAIL-only upload) and records the
-annotated frames with the log lines in a terminal panel.
+ONNX anomaly detector, heat map overlay, FAIL-only upload), then animates the
+result: a scan line moves over the part, the annotated result fades in, and
+the log lines appear in the terminal panel.
+
+Scene 1: a good part passes (green outline, no upload).
+Scene 2: an out-of-spec scratched part fails (red outline, heat map on the
+scratch, upload log lines).
 
 What is real and what is a stub:
 
@@ -42,11 +47,14 @@ from edge.pipeline import Inspector, load_thresholds  # noqa: E402
 
 SCALE = 10.0  # pixels per mm
 FRAME_W, FRAME_H = 1280, 720
-OUT_W, OUT_H = 420, 236  # annotated frame in the GIF
-PANEL_H = 88  # terminal panel in the GIF
+OUT_W, OUT_H = 440, 248  # annotated frame in the GIF
+PANEL_H = 92  # terminal panel in the GIF
 FPS = 10
-SCENE_FRAMES = 50  # 50 frames at 10 FPS = 5 seconds per still frame, 2 scenes
-COLORS = 12
+SCAN_FRAMES = 12  # frames of the scan line sweep
+REVEAL_FRAMES = 4  # frames of the fade from raw frame to annotation
+LINE_FRAMES = 3  # frames between two new log lines
+COLORS = 16
+MAX_LINE = 60
 
 LOG_LINES: List[str] = []
 
@@ -54,8 +62,8 @@ LOG_LINES: List[str] = []
 class _Collect(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         line = f"{record.name}: {record.getMessage()}"
-        if len(line) > 52:
-            line = line[:49] + "..."
+        if len(line) > MAX_LINE:
+            line = line[: MAX_LINE - 3] + "..."
         LOG_LINES.append(line)
 
 
@@ -164,20 +172,65 @@ def draw_part(
     return frame
 
 
-def render_panel(annotated: np.ndarray, lines: List[str]) -> np.ndarray:
-    """Annotated frame (scaled) above a terminal panel with the last log lines."""
-    small = cv2.resize(annotated, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
+def resize_top(frame: np.ndarray) -> np.ndarray:
+    return cv2.resize(frame, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
+
+
+def compose(top: np.ndarray, lines: List[str]) -> np.ndarray:
+    """Frame on top, terminal panel with the last log lines below."""
     panel = np.full((PANEL_H, OUT_W, 3), (24, 24, 24), np.uint8)
     cv2.line(panel, (0, 0), (OUT_W, 0), (70, 70, 70), 1)
-    y = 22
+    y = 21
     for line in lines[-4:]:
         green = "PASS" in line or "uploaded" in line or "PutObject" in line
         color = (150, 230, 150) if green else (200, 200, 200)
         if "FAIL" in line and "PASS" not in line:
             color = (120, 150, 250)
-        cv2.putText(panel, line, (6, y), cv2.FONT_HERSHEY_PLAIN, 0.8, color, 1, cv2.LINE_AA)
-        y += 16
-    return np.vstack([small, panel])
+        cv2.putText(panel, line, (6, y), cv2.FONT_HERSHEY_PLAIN, 0.78, color, 1, cv2.LINE_AA)
+        y += 17
+    return np.vstack([top, panel])
+
+
+def scan_frame(base: np.ndarray, frac: float) -> np.ndarray:
+    """Raw frame with a bright scan line that moves from top to bottom."""
+    img = base.copy()
+    y = int(min(max(frac, 0.0), 1.0) * (OUT_H - 1))
+    cv2.line(img, (0, y), (OUT_W, y), (255, 220, 0), 2)
+    for d, color in ((3, (150, 130, 20)), (6, (90, 80, 20))):
+        cv2.line(img, (0, max(0, y - d)), (OUT_W, max(0, y - d)), color, 1)
+    return img
+
+
+def animate_scene(
+    raw: np.ndarray,
+    annotated: np.ndarray,
+    measure_line: str,
+    final_lines: List[str],
+    hold: int,
+) -> List[np.ndarray]:
+    """Scan sweep, fade to the annotation, then reveal the log lines one by one."""
+    base = resize_top(raw)
+    ann = resize_top(annotated)
+    out: List[np.ndarray] = []
+
+    for i in range(SCAN_FRAMES):
+        frac = (i + 1) / SCAN_FRAMES
+        status = f"edge.pipeline: scanning part ... {int(frac * 100)}%"
+        out.append(compose(scan_frame(base, frac), [status]))
+
+    for i in range(REVEAL_FRAMES):
+        alpha = (i + 1) / REVEAL_FRAMES
+        top = cv2.addWeighted(base, 1.0 - alpha, ann, alpha, 0)
+        out.append(compose(top, [measure_line]))
+
+    shown: List[str] = [measure_line]
+    for line in final_lines:
+        shown.append(line)
+        for _ in range(LINE_FRAMES):
+            out.append(compose(ann, shown))
+    for _ in range(hold):
+        out.append(compose(ann, shown))
+    return out
 
 
 def main() -> None:
@@ -224,11 +277,11 @@ def main() -> None:
 
         frames: List[np.ndarray] = []
         scenes = [
-            # (width_mm, height_mm, scratch, label)
-            (40.0, 30.0, False, "good part"),
-            (43.0, 30.0, True, "out-of-spec part with scratch"),
+            # (width_mm, height_mm, scratch, label, hold)
+            (40.0, 30.0, False, "good part", 8),
+            (43.0, 30.0, True, "out-of-spec part with scratch", 12),
         ]
-        for width_mm, height_mm, scratch, label in scenes:
+        for width_mm, height_mm, scratch, label, hold in scenes:
             raw = draw_part(width_mm, height_mm, scratch)
             logging.disable(logging.INFO)
             for _ in range(3):  # fill caches before recording
@@ -252,8 +305,11 @@ def main() -> None:
                 f"{result.measurements_mm['height']:.2f} mm, type={result.defect_type}, "
                 f"score={result.anomaly_score}, uploads={len(s3.calls)}"
             )
-            image = render_panel(annotated, list(LOG_LINES))
-            frames.extend([image] * SCENE_FRAMES)
+            measure_line = (
+                f"edge.metrology: {result.measurements_mm['width']:.2f} x "
+                f"{result.measurements_mm['height']:.2f} mm, {verdict}"
+            )
+            frames.extend(animate_scene(raw, annotated, measure_line, list(LOG_LINES), hold))
 
     rgb = [Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) for f in frames]
     pal = [im.quantize(colors=COLORS, method=Image.Quantize.MEDIANCUT) for im in rgb]
@@ -265,7 +321,10 @@ def main() -> None:
         loop=0,
         optimize=True,
     )
-    print(f"wrote {out_path} ({out_path.stat().st_size / 1024:.0f} KB, {len(pal)} frames)")
+    print(
+        f"wrote {out_path} ({out_path.stat().st_size / 1024:.0f} KB, "
+        f"{len(pal)} frames, {len(pal) / FPS:.1f} s)"
+    )
 
 
 if __name__ == "__main__":
