@@ -4,14 +4,15 @@
 units: mm
 
 # Measured features are "width", "height" and "area".
-# A feature passes when |measured - nominal| <= tolerance.
+# A feature passes when |measured - target_mm| <= tolerance_mm.
+# Otherwise the frame is flagged as a Dimensional Fail.
 features:
   width:
-    nominal: 40.0
-    tolerance: 0.5
+    target_mm: 40.0
+    tolerance_mm: 0.5
   height:
-    nominal: 30.0
-    tolerance: 0.5
+    target_mm: 30.0
+    tolerance_mm: 0.5
 
 anomaly:
   # Score above this value marks the part as defective.

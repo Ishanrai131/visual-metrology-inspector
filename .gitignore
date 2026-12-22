@@ -9,6 +9,7 @@ __pycache__/
 reports/
 models/*.onnx
 models/*.npz
+data/targets/
 
 # Sample data: keep folders, ignore large media
 data/calibration_boards/*
