@@ -1,0 +1,18 @@
+# Camera intrinsics, lens distortion and ArUco scale reference.
+#
+# The values below are placeholders for a 1280x720 camera. Replace them with
+# the output of edge.calibration.calibrate_from_checkerboard() for your own
+# camera and lens, then save the result here.
+image_size: [1280, 720]          # (width, height) in pixels
+
+camera_matrix:                   # 3x3 intrinsic matrix (fx, fy, cx, cy)
+  - [1000.0, 0.0, 640.0]
+  - [0.0, 1000.0, 360.0]
+  - [0.0, 0.0, 1.0]
+
+dist_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]   # k1, k2, p1, p2, k3
+
+aruco:
+  dictionary: DICT_4X4_50        # OpenCV ArUco dictionary name
+  marker_id: 0                   # ID of the marker printed next to the part
+  marker_size_mm: 20.0           # measured length of one marker side, in mm
