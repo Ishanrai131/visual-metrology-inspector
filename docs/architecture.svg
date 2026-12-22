@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="470" viewBox="0 0 1240 470" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#343a40"/>
+    </marker>
+    <style>
+      .box { stroke: #343a40; stroke-width: 2; rx: 12; ry: 12; }
+      .title { font-size: 16px; font-weight: 700; fill: #212529; }
+      .sub { font-size: 12.5px; fill: #343a40; }
+      .head { font-size: 24px; font-weight: 700; fill: #212529; }
+      .note { font-size: 12.5px; fill: #495057; }
+      .flow { stroke: #343a40; stroke-width: 2.2; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1240" height="470" fill="#ffffff"/>
+  <text x="30" y="38" class="head">Visual Metrology Inspector - system architecture</text>
+  <text x="30" y="60" class="note">Edge inspection runs offline on the Docker image. Only a FAIL part goes to AWS. Every AWS resource is least-privilege.</text>
+
+  <!-- Row of service boxes -->
+  <g>
+    <rect class="box" x="30" y="92" width="200" height="112" fill="#e7f5ff"/>
+    <text x="46" y="120" class="title">OpenCV Edge Node</text>
+    <text x="46" y="142" class="sub">undistort - ArUco scale</text>
+    <text x="46" y="160" class="sub">minAreaRect mm readout</text>
+    <text x="46" y="178" class="sub">ONNX anomaly score + heat map</text>
+  </g>
+
+  <g>
+    <rect class="box" x="265" y="92" width="200" height="112" fill="#e3fafc"/>
+    <text x="281" y="120" class="title">Docker</text>
+    <text x="281" y="142" class="sub">python:3.10-slim multi-stage</text>
+    <text x="281" y="160" class="sub">libgl1 + libglib2.0-0</text>
+    <text x="281" y="178" class="sub">ENTRYPOINT edge pipeline</text>
+  </g>
+
+  <g>
+    <rect class="box" x="500" y="92" width="200" height="112" fill="#fff4e6"/>
+    <text x="516" y="120" class="title">AWS S3</text>
+    <text x="516" y="142" class="sub">defects/ prefix only</text>
+    <text x="516" y="160" class="sub">JPEG + FAIL metadata</text>
+    <text x="516" y="178" class="sub">30-day expiry lifecycle</text>
+  </g>
+
+  <g>
+    <rect class="box" x="735" y="92" width="200" height="112" fill="#fff9db"/>
+    <text x="751" y="120" class="title">AWS Lambda</text>
+    <text x="751" y="142" class="sub">S3 ObjectCreated trigger</text>
+    <text x="751" y="160" class="sub">reads object metadata</text>
+    <text x="751" y="178" class="sub">writes item, sends alert</text>
+  </g>
+
+  <g>
+    <rect class="box" x="970" y="92" width="240" height="112" fill="#ebfbee"/>
+    <text x="986" y="120" class="title">DynamoDB</text>
+    <text x="986" y="142" class="sub">InspectionTelemetry</text>
+    <text x="986" y="160" class="sub">PK part_id (S)</text>
+    <text x="986" y="178" class="sub">SK timestamp (S)</text>
+  </g>
+
+  <!-- Arrows -->
+  <line class="flow" x1="230" y1="148" x2="261" y2="148"/>
+  <line class="flow" x1="465" y1="148" x2="496" y2="148"/>
+  <line class="flow" x1="700" y1="148" x2="731" y2="148"/>
+  <line class="flow" x1="935" y1="148" x2="966" y2="148"/>
+
+  <!-- Below the row: decision and alert boxes -->
+  <g>
+    <rect class="box" x="30" y="270" width="200" height="112" fill="#f8f9fa"/>
+    <text x="46" y="298" class="title">PASS</text>
+    <text x="46" y="320" class="sub">green outline + mm readout</text>
+    <text x="46" y="338" class="sub">stays on the device</text>
+    <text x="46" y="356" class="sub">no network call</text>
+  </g>
+
+  <g>
+    <rect class="box" x="265" y="270" width="200" height="112" fill="#fff5f5"/>
+    <text x="281" y="298" class="title">FAIL</text>
+    <text x="281" y="320" class="sub">red outline + heat map</text>
+    <text x="281" y="338" class="sub">FAIL only upload to S3</text>
+    <text x="281" y="356" class="sub">cv2.imencode JPEG in memory</text>
+  </g>
+  <line class="flow" x1="365" y1="206" x2="365" y2="266"/>
+
+  <g>
+    <rect class="box" x="735" y="270" width="200" height="112" fill="#f3f0ff"/>
+    <text x="751" y="298" class="title">SNS / Slack alert</text>
+    <text x="751" y="320" class="sub">SNS email (optional)</text>
+    <text x="751" y="338" class="sub">Slack incoming webhook</text>
+    <text x="751" y="356" class="sub">alert failure never blocks</text>
+  </g>
+  <line class="flow" x1="835" y1="206" x2="835" y2="266"/>
+
+  <!-- Least privilege note -->
+  <g>
+    <rect class="box" x="970" y="270" width="240" height="112" fill="#f8f9fa"/>
+    <text x="986" y="298" class="title">IAM least privilege</text>
+    <text x="986" y="320" class="sub">edge: s3:PutObject on defects/*</text>
+    <text x="986" y="338" class="sub">and dynamodb:PutItem only</text>
+    <text x="986" y="356" class="sub">Lambda: GetObject, PutItem, Publish</text>
+  </g>
+
+  <text x="30" y="432" class="note">Open the editable source in Excalidraw: docs/architecture.excalidraw (excalidraw.com - Open).</text>
+</svg>
