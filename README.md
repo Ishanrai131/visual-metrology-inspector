@@ -11,15 +11,15 @@ telemetry to DynamoDB and fires an SNS alert.
 
 ```
  Camera ──▶ Edge (Docker: OpenCV + ONNX Runtime)
-              │  undistort ─▶ ArUco scale ─▶ sub-pixel metrology ─▶ anomaly score
+              │  undistort ─▶ ArUco scale ─▶ sub-pixel metrology ─▶ crop ─▶ anomaly score
               │
               ├─ PASS ─▶ green overlay, nothing leaves the device
               │
-              └─ FAIL ─▶ annotated JPEG + telemetry metadata ─▶ S3 (defects/)
-                                                               │ ObjectCreated
-                                                               ▼
-                                                    Lambda ─▶ DynamoDB telemetry
-                                                           └─▶ SNS alert
+              └─ FAIL ─▶ annotated JPEG + heat map + telemetry ─▶ S3 (defects/)
+                                                                │ ObjectCreated
+                                                                ▼
+                                                     Lambda ─▶ DynamoDB telemetry
+                                                            └─▶ SNS alert
 ```
 
 ## Repository layout
@@ -29,7 +29,7 @@ visual-metrology-inspector/
 ├── .github/workflows/ci.yml       pytest + Docker build on every push
 ├── configs/
 │   ├── camera_matrix.yaml         camera intrinsics, distortion, ArUco reference
-│   └── thresholds.yaml            dimensional tolerances (mm) and anomaly cut-off
+│   └── thresholds.yaml            dimensional tolerances (mm) and anomaly cut-offs
 ├── data/
 │   ├── calibration_boards/        checkerboard images for camera calibration
 │   └── sample_parts/              good and defective part images / videos
@@ -44,7 +44,13 @@ visual-metrology-inspector/
 ├── infrastructure/
 │   ├── lambda_function.py         Lambda handler triggered by an S3 upload
 │   └── iam_policy.json            least-privilege IAM permissions
-├── tests/test_metrology.py        unit tests for the pixel-to-mm math
+├── scripts/train_anomalib.py      anomalib training + ONNX export + calibration
+├── notebooks/
+│   └── colab_train_anomalib.ipynb Google Colab: train and download the model
+├── tests/
+│   ├── test_metrology.py          pixel-to-mm math, ArUco, dimensions
+│   ├── test_anomaly_detector.py   ONNX score, heat map and mask
+│   └── test_pipeline.py           crop, heat map overlay, inspection loop
 ├── Dockerfile
 ├── requirements.txt
 └── README.md
@@ -145,26 +151,64 @@ features:
   height: {target_mm: 30.0, tolerance_mm: 0.5}
 ```
 
-### 4. Surface anomaly detection (`src/edge/anomaly_detector.py`)
+## Phase 3: surface anomaly detection
 
-- `OnnxAnomalyDetector` runs a model exported from PyTorch through ONNX
-  Runtime. Input is resized to `DetectorConfig.input_size`, normalised with
-  ImageNet mean/std and passed as NCHW float32. The first output scalar is
-  read as a probability in `[0, 1]`; a value outside that range is treated as
-  a logit. CPU, CoreML or CUDA execution providers are selected automatically.
-- `PatchCoreDetector` scores patches against a memory bank of good-part
-  embeddings (`.npz` with `embeddings` of shape `(N, 256)` and optional
-  `image_size`). It needs the optional `torch` and `torchvision` packages
-  (`pip install -e ".[patchcore]"`).
+### Train and export the model (`scripts/train_anomalib.py`)
 
-`configs/thresholds.yaml` sets `anomaly.score_threshold`.
+Training uses Intel anomalib (Padim or Patchcore, one epoch, about 5 minutes
+on a free Colab GPU). It does not need labelled defects: only photos of a good
+part.
 
-### 5. Inspection loop (`src/edge/pipeline.py`)
+On Google Colab, open `notebooks/colab_train_anomalib.ipynb` and run all
+cells. Locally or on any GPU machine (`pip install -e ".[train]"`):
 
-`Inspector.process_frame()` runs steps 1 to 4, decides PASS or FAIL, draws the
-outline, dimensions and verdict, and on FAIL saves the annotated JPEG to
-`reports/defects/` and uploads it to S3 (if `AWS_S3_BUCKET` is set). A failed
-network upload is logged and never stops the live loop.
+```bash
+# MVTec AD category (downloaded by anomalib): screw, metal_nut, transistor, ...
+python scripts/train_anomalib.py --datamodule mvtec --category screw --model padim
+
+# your own part: data/parts/bracket/good/*.jpg (30-40 photos) and optional bad/*.jpg
+python scripts/train_anomalib.py --datamodule folder \
+    --data-dir data/parts/bracket --category bracket --model patchcore
+```
+
+Outputs in `models/`:
+
+- `anomaly.onnx` - the ONNX model for onnxruntime.
+- `anomaly_config.yaml` - input size, normalisation, `score_scale`, thresholds.
+
+The script then scores the good and bad images with onnxruntime, picks the raw
+threshold (Youden's J with defect photos; mean + 3*std of good scores without
+them) and writes `score_scale = 2 * raw_threshold`. That maps the raw score to
+a 0.0-1.0 score where 0.5 is the calibrated threshold.
+
+### Detection (`src/edge/anomaly_detector.py`)
+
+- `OnnxAnomalyDetector` loads `anomaly.onnx` and `anomaly_config.yaml` (same
+  folder; `--model-config` overrides). The anomalib ONNX graph contains the
+  resize and ImageNet normalisation, so the config uses `normalization: unit`:
+  the edge passes RGB in 0..1 only. A model with a different input format can
+  use `normalization: imagenet` or `raw`.
+- On each frame the pipeline crops the part with the bounding box from
+  Phase 2 (`edge.metrology.crop_part`, margin `inspection.part_margin`) and
+  passes the crop to `score()`.
+- `score()` returns an `AnomalyResult`: a 0.0-1.0 score, the defect flag, a
+  0.0-1.0 heat map the size of the crop and a boolean defect mask (heat map at
+  or above `anomaly.mask_threshold`). A raw score outside 0..1 needs
+  `score_scale`; otherwise it is squashed and a warning is logged.
+- `PatchCoreDetector` (memory-bank PatchCore with torch) remains as an
+  optional alternative.
+
+### Heat map overlay and verdict (`src/edge/pipeline.py`)
+
+`overlay_heatmap()` maps the heat map to colours (`cv2.COLORMAP_JET`) and
+blends it into the frame region with `cv2.addWeighted` (strength
+`inspection.heatmap_alpha`). Only pixels above a small weight are blended, so
+clean pixels keep their value. The part outline, dimensions, anomaly score and
+the PASS/FAIL verdict are drawn on top.
+
+`Inspector.process_frame()` decides PASS or FAIL. On FAIL the annotated JPEG
+is saved to `reports/defects/` and uploaded to S3 (if `AWS_S3_BUCKET` is set).
+A failed network upload is logged and never stops the live loop.
 
 ## Cloud reporting
 
@@ -237,7 +281,11 @@ pytest -q
 `tests/test_metrology.py` covers the pixel-to-millimetre conversions, the
 perimeter-based ArUco scale, the printable targets, saving and loading the
 camera model, rectangle measurement on synthetic images (including a rotated
-part) and the tolerance checks.
+part) and the tolerance checks. `tests/test_anomaly_detector.py` runs a small
+constant-output ONNX graph through `OnnxAnomalyDetector` to check the 0..1
+score, the heat map and the mask. `tests/test_pipeline.py` checks the part
+crop, the `cv2.addWeighted` heat map overlay and the full inspection loop with
+a fake detector. CI also installs `onnx` for these tests.
 
 `.github/workflows/ci.yml` runs pytest on Python 3.11 and then checks that the
 Dockerfile builds, on every push to `main` and every pull request.
@@ -246,6 +294,7 @@ Dockerfile builds, on every push to `main` and every pull request.
 
 - [x] Phase 1: repository structure, edge core, cloud client, CI and Docker
 - [x] Phase 2: camera calibration CLI, ArUco perimeter scale, minAreaRect metrology
-- [ ] Training and export of the anomaly model (ONNX)
+- [x] Phase 3: anomalib training/ONNX export script, crop inference, heat map overlay
+- [ ] Real trained anomaly model checked in (needs dataset or part photos)
 - [ ] End-to-end cloud demo with real AWS resources
 - [ ] Camera calibration sample data
