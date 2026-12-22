@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Local artefacts
+reports/
+models/*.onnx
+models/*.npz
+
+# Sample data: keep folders, ignore large media
+data/calibration_boards/*
+!data/calibration_boards/.gitkeep
+data/sample_parts/*
+!data/sample_parts/.gitkeep
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
