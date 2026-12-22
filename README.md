@@ -1,5 +1,10 @@
 # Visual Metrology Inspector
 
+[![CI](https://github.com/Ishanrai131/visual-metrology-inspector/actions/workflows/ci.yml/badge.svg)](https://github.com/Ishanrai131/visual-metrology-inspector/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![Docker](https://img.shields.io/badge/docker-multi--stage-2496ed)
+![License](https://img.shields.io/badge/license-MIT-green)
+
 A cloud-connected machine vision system for dimensional metrology and surface
 defect inspection.
 
@@ -9,30 +14,90 @@ scores surface anomalies with an ONNX / PatchCore model. Parts that fail go to
 the cloud: the annotated image lands in S3, and an AWS Lambda writes the
 telemetry to DynamoDB and sends an SNS and/or Slack alert.
 
+## Demo
+
+![Inspection demo: a good part passes, an out-of-spec scratched part fails and uploads](docs/demo.gif)
+
+*10-second run of `src/edge/pipeline.py` on synthetic frames: a 40 x 30 mm part
+passes (green outline, mm readout), then a 43 x 30 mm part with a scratch fails
+(red outline, heat map on the scratch, dimensional + surface reasons). The
+terminal panel shows the pipeline log: the annotated JPEG is encoded with
+`cv2.imencode`, uploaded to S3 with metadata `measured_mm=43.09x30.09`,
+`defect_type=dimensional+surface`, `anomaly_score=0.816`, and the PASS part
+makes no upload.*
+
+The demo has no camera and no AWS account. The ONNX scratch detector is a
+small synthetic model built by `scripts/make_demo.py`, and the S3 client is a
+local stub that records the `put_object` call and logs it. The pipeline,
+metrology, detector and cloud client code is the real code. Rebuild the GIF
+with `python scripts/make_demo.py`.
+
+## Architecture
+
+![Architecture: OpenCV edge node, Docker, AWS S3, Lambda, DynamoDB](docs/architecture.svg)
+
+Editable source: [`docs/architecture.excalidraw`](docs/architecture.excalidraw)
+(open it on [excalidraw.com](https://excalidraw.com), File > Open). Rebuild it
+with `python scripts/make_architecture.py`.
+
 ```
- Camera ──▶ Edge (Docker: OpenCV + ONNX Runtime)
-              │  undistort ─▶ ArUco scale ─▶ sub-pixel metrology ─▶ crop ─▶ anomaly score
+ Camera ──▶ OpenCV Edge Node (Docker: python:3.10-slim, OpenCV + ONNX Runtime)
+              │  undistort ─▶ ArUco scale ─▶ minAreaRect mm ─▶ crop ─▶ anomaly score
               │
               ├─ PASS ─▶ green overlay, nothing leaves the device
               │
-              └─ FAIL ─▶ annotated JPEG + heat map + telemetry metadata ─▶ S3 (defects/)
-                                                                          │ ObjectCreated
-                                                                          ▼
-                                                               Lambda ─▶ DynamoDB InspectionTelemetry
-                                                                      └─▶ SNS / Slack alert
+              └─ FAIL ─▶ annotated JPEG + heat map + metadata ─▶ S3 (defects/)
+                                                                  │ ObjectCreated
+                                                                  ▼
+                                                       Lambda ─▶ DynamoDB InspectionTelemetry
+                                                               └─▶ SNS / Slack alert
 ```
+
+## Benchmarks
+
+Measured with `python scripts/benchmark.py` on a 2015 Intel laptop, no GPU.
+The frames are synthetic 1280x720 images (bright part on a dark table). All
+values are from this run, not from a spec sheet.
+
+| Metric | Result | Notes |
+| --- | --- | --- |
+| Edge FPS, metrology only (undistort + minAreaRect) | **22 FPS** | 1280x720, 1 CPU core class, Python 3.9, OpenCV 4.10 headless |
+| Edge FPS, metrology + ONNX detector | **13 FPS** | Same frame, tiny 56x56 synthetic ONNX model; 93 ms per FAIL frame including JPEG encode |
+| Calibration error (pixel-to-mm + outline) | **mean 0.088 mm, max 0.091 mm** | 30 synthetic sizes, 10 to 50 mm, 10 px/mm, Gaussian noise sigma = 3 |
+| Lambda handler, local run with fake AWS clients | **0.28 ms per event**, module import 482 ms | This is not an AWS cold start. It shows only the handler work in Python. |
+| AWS Lambda cold start | **not measured yet** | Needs a deployed stack. See below for how to measure it. |
+
+**About the numbers**
+
+- FPS is `frames / seconds` over 60 `Inspector.process_frame()` calls after 5
+  warm-up frames. A real anomalib PatchCore or Padim model is larger than the
+  demo model and will lower the detector FPS. Measure your own model with
+  `scripts/benchmark.py` after you train it.
+- Calibration error is the absolute error of `measure_part` on parts of known
+  size with a fixed scale of 10 px/mm. A real camera adds the ArUco scale
+  error and lens distortion residual.
+- To measure the real AWS cold start, deploy
+  `infrastructure/template.yaml`, then watch `Duration` and the `Init
+  Duration` report in CloudWatch Logs for `visual-metrology-defect-handler`
+  after an update, or run `scripts/deploy_aws.sh` and time the first FAIL
+  upload. Add the result in the table above.
 
 ## Repository layout
 
 ```
 visual-metrology-inspector/
-├── .github/workflows/ci.yml       pytest + Docker build on every push
+├── .github/workflows/ci.yml       pytest (pixel-to-mm + full suite) and Docker build + smoke run
+├── .dockerignore
 ├── configs/
 │   ├── camera_matrix.yaml         camera intrinsics, distortion, ArUco reference
 │   └── thresholds.yaml            dimensional tolerances (mm) and anomaly cut-offs
 ├── data/
 │   ├── calibration_boards/        checkerboard images for camera calibration
 │   └── sample_parts/              good and defective part images / videos
+├── docs/
+│   ├── demo.gif                   README demo recording (built by scripts/make_demo.py)
+│   ├── architecture.svg           architecture diagram for the README
+│   └── architecture.excalidraw    editable Excalidraw source of the diagram
 ├── src/
 │   ├── edge/
 │   │   ├── calibration.py         lens undistortion and ArUco pixel-to-mm scale
@@ -47,23 +112,27 @@ visual-metrology-inspector/
 │   └── iam_policy.json            least-privilege edge policy (standalone JSON)
 ├── scripts/
 │   ├── train_anomalib.py          anomalib training + ONNX export + calibration
-│   └── deploy_aws.sh              deploy the Phase 4 stack and Lambda code
+│   ├── deploy_aws.sh              deploy the Phase 4 stack and Lambda code
+│   ├── make_demo.py               build docs/demo.gif (synthetic, no AWS call)
+│   ├── make_architecture.py       build docs/architecture.excalidraw
+│   └── benchmark.py               FPS, calibration error and handler timing
 ├── notebooks/
 │   └── colab_train_anomalib.ipynb Google Colab: train and download the model
 ├── tests/
 │   ├── test_metrology.py          pixel-to-mm math, ArUco, dimensions
 │   ├── test_anomaly_detector.py   ONNX score, heat map and mask
-│   ├── test_pipeline.py           crop, heat map overlay, inspection loop
+│   ├── test_pipeline.py           crop, heat map overlay, inspection loop, FAIL-only upload
 │   ├── test_aws_client.py         S3 upload, metadata, FAIL-only rule
 │   └── test_lambda.py             DynamoDB record, SNS and Slack alerts
-├── Dockerfile
+├── Dockerfile                     multi-stage python:3.10-slim image
 ├── requirements.txt
 └── README.md
 ```
 
 ## Quick start
 
-Python 3.9+ is required. OpenCV is the headless build, so no display is needed.
+Python 3.10+ is recommended (3.9 also works). OpenCV is the headless build, so
+no display is needed.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -82,6 +151,44 @@ python -m edge.pipeline --source data/sample_parts/defective_part.jpg \
 ```
 
 `PYTHONPATH=src` is set by the editable install (or by the Docker image).
+Rebuild the demo and the benchmarks with:
+
+```bash
+pip install pillow onnx                # needed by the demo and benchmark scripts
+python scripts/make_demo.py            # writes docs/demo.gif
+python scripts/benchmark.py            # prints the numbers in the table above
+python scripts/benchmark.py --markdown # same numbers as README table rows
+```
+
+## Docker
+
+The `Dockerfile` is multi-stage:
+
+1. `builder` (`python:3.10-slim`) creates `/opt/venv` and installs
+   `requirements.txt`.
+2. `runtime` (`python:3.10-slim`) installs `libgl1`, `libglib2.0-0` (OpenCV
+   shared libraries) and `libgomp1` (ONNX Runtime), copies `/opt/venv`, the
+   configs and the source, then runs as the unprivileged user `inspector`.
+   Entrypoint: `python src/edge/pipeline.py`.
+
+```bash
+docker build -t visual-metrology-inspector .
+docker run --rm visual-metrology-inspector --help
+docker run --rm -v "$PWD/reports:/app/reports" -v "$PWD/data:/app/data" \
+    visual-metrology-inspector --source /app/data/sample_parts/part.mp4 --no-display
+```
+
+To enable cloud reporting, pass the environment variables and credentials:
+
+```bash
+docker run --rm -v "$PWD/reports:/app/reports" -v "$PWD/models:/app/models" \
+    -e AWS_S3_BUCKET=metrology-defect-captures-yourname -e AWS_REGION=eu-west-1 \
+    -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
+    visual-metrology-inspector --source 0 --model /app/models/anomaly.onnx --no-display
+```
+
+The image has `PYTHONPATH=/app/src`, so `from edge...` imports work with the
+direct script entrypoint.
 
 ## Phase 2: camera calibration and spatial scale
 
@@ -230,6 +337,7 @@ anomaly above the threshold, or both). PASS frames are never uploaded.
 Deploy (needs AWS CLI v2 with admin credentials):
 
 ```bash
+chmod +x scripts/deploy_aws.sh
 BUCKET_NAME=metrology-defect-captures-yourname \
 ALERT_EMAIL=you@example.com \
 SLACK_WEBHOOK_URL=https://hooks.slack.com/services/... \
@@ -262,9 +370,9 @@ S3 object metadata:
 
 | Metadata key | Example |
 | --- | --- |
-| `measured_mm` | `20.09x12.09` (width x height in mm) |
+| `measured_mm` | `43.09x30.09` (width x height in mm) |
 | `defect_type` | `dimensional`, `surface`, `dimensional+surface` or `none` |
-| `anomaly_score` | `0.9100`, or empty when no anomaly model ran |
+| `anomaly_score` | `0.8165`, or empty when no anomaly model ran |
 | `part_id`, `timestamp`, `inspection_id`, `status` | `bracket-07`, ISO-8601 UTC, id, `FAIL` |
 | `width_mm`, `height_mm`, `area_mm2`, `pixels_per_mm`, `reasons` | full numbers and the failure reasons |
 
@@ -288,26 +396,6 @@ each capture it:
 An alert failure is logged and does not block the DynamoDB record. Other keys
 and non-image files are skipped.
 
-## Docker
-
-The image runs the same on a laptop, a Raspberry Pi (linux/arm64) or an EC2
-instance:
-
-```bash
-docker build -t visual-metrology-inspector .
-docker run --rm -v "$PWD/reports:/app/reports" visual-metrology-inspector \
-    --source data/sample_parts/part.mp4 --no-display
-```
-
-To enable cloud reporting, pass the environment variables and credentials:
-
-```bash
-docker run --rm -v "$PWD/reports:/app/reports" \
-    -e AWS_S3_BUCKET=metrology-defect-captures-yourname -e AWS_REGION=eu-west-1 \
-    -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
-    visual-metrology-inspector --source 0 --no-display
-```
-
 ## Tests and CI
 
 ```bash
@@ -325,9 +413,18 @@ pytest -q
 - `tests/test_lambda.py`: DynamoDB record (part_id + timestamp), SNS publish,
   Slack webhook, skip rules with fake AWS clients.
 
-`.github/workflows/ci.yml` runs pytest on Python 3.11 (it also installs `onnx`
-for the detector tests) and then checks that the Dockerfile builds, on every
-push to `main` and every pull request.
+`.github/workflows/ci.yml` runs on every push to `main` and every pull
+request, on Python 3.10:
+
+1. `pytest -q tests/test_metrology.py` - the pixel-to-mm conversion tests.
+2. `pytest -q` - the full suite (it also installs `onnx` for the detector
+   tests).
+3. `docker build -t visual-metrology-inspector:ci .` then
+   `docker run --rm visual-metrology-inspector:ci --help` - the image must
+   build and the entrypoint must start.
+
+The Docker build was not run on the author's machine (no Docker daemon
+there). The Docker step runs in GitHub Actions on every push.
 
 ## Roadmap
 
@@ -335,6 +432,8 @@ push to `main` and every pull request.
 - [x] Phase 2: camera calibration CLI, ArUco perimeter scale, minAreaRect metrology
 - [x] Phase 3: anomalib training/ONNX export script, crop inference, heat map overlay
 - [x] Phase 4: CloudFormation backend, FAIL-only upload with metadata, Lambda to DynamoDB + SNS/Slack
+- [x] Phase 5: multi-stage Dockerfile, CI with pixel-to-mm tests and Docker smoke run, demo GIF, architecture diagram, benchmarks
 - [ ] Real trained anomaly model checked in (needs dataset or part photos)
 - [ ] End-to-end cloud demo with real AWS resources (deploy the stack, run a FAIL capture)
+- [ ] Measure AWS Lambda cold start on the deployed stack and add it to the benchmark table
 - [ ] Camera calibration sample data
