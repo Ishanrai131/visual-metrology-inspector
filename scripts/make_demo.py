@@ -1,4 +1,4 @@
-"""Build docs/demo.gif: a 10-second synthetic inspection run.
+"""Build docs/demo.gif: two still frames (5 seconds each) of a synthetic run.
 
 No camera and no AWS account are needed. The script draws a bright part on a
 dark frame, runs the real edge pipeline (undistort, minAreaRect metrology,
@@ -45,7 +45,7 @@ FRAME_W, FRAME_H = 1280, 720
 OUT_W, OUT_H = 420, 236  # annotated frame in the GIF
 PANEL_H = 88  # terminal panel in the GIF
 FPS = 10
-SCENE_FRAMES = 50  # 5 seconds per scene, 2 scenes = 10 seconds
+SCENE_FRAMES = 50  # 50 frames at 10 FPS = 5 seconds per still frame, 2 scenes
 COLORS = 12
 
 LOG_LINES: List[str] = []
