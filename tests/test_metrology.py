@@ -8,9 +8,13 @@ import pytest
 from edge.calibration import (
     CameraModel,
     CalibrationError,
+    load_camera_model,
+    make_aruco_marker_image,
+    make_checkerboard_image,
+    measure_scale,
     mm_to_pixels,
     pixels_to_mm,
-    measure_scale,
+    save_camera_model,
 )
 from edge.metrology import (
     MeasurementError,
@@ -52,6 +56,7 @@ def camera_model() -> CameraModel:
         image_size=(640, 480),
         camera_matrix=np.array([[800.0, 0.0, 320.0], [0.0, 800.0, 240.0], [0.0, 0.0, 1.0]]),
         dist_coeffs=np.zeros((1, 5)),
+        aruco_marker_size_mm=50.0,
     )
 
 
@@ -80,8 +85,10 @@ def test_scale_must_be_positive():
 
 def test_scale_from_aruco_marker():
     result = measure_scale(aruco_image(marker_px=200), camera_model())
-    # Marker side = 200 px, physical size = 20 mm -> 10 px/mm.
-    assert result.pixels_per_mm == pytest.approx(10.0, abs=0.5)
+    # Side 200 px -> perimeter 800 px; real perimeter 4 * 50 mm = 200 mm.
+    assert result.marker.perimeter_px == pytest.approx(800.0, abs=8.0)
+    assert result.marker.side_px == pytest.approx(result.marker.perimeter_px / 4.0)
+    assert result.pixels_per_mm == pytest.approx(4.0, abs=0.2)
     assert result.marker.marker_id == 0
 
 
@@ -98,12 +105,41 @@ def test_measure_scale_uses_marker_size():
         camera_matrix=small.camera_matrix,
         dist_coeffs=small.dist_coeffs,
         aruco_marker_id=0,
-        aruco_marker_size_mm=40.0,
+        aruco_marker_size_mm=100.0,
     )
     image = aruco_image(marker_px=200)
+    # Twice the real marker size (perimeter 400 mm) gives half the scale.
     assert measure_scale(image, small).pixels_per_mm == pytest.approx(
         measure_scale(image, big).pixels_per_mm * 2.0, rel=1e-6
     )
+
+
+def test_printable_targets_detect():
+    model = camera_model()
+    checker = make_checkerboard_image((9, 6), square_size_mm=25.0, dpi=100)
+    found, _ = cv2.findChessboardCorners(checker, (9, 6))
+    assert found
+    marker = make_aruco_marker_image(50.0, "DICT_4X4_50", 0, dpi=100)
+    assert measure_scale(marker, model).pixels_per_mm > 0
+
+
+def test_save_and_load_camera_model(tmp_path):
+    original = camera_model()
+    path = save_camera_model(
+        tmp_path / "camera_matrix.yaml",
+        image_size=(640, 480),
+        camera_matrix=original.camera_matrix,
+        dist_coeffs=original.dist_coeffs,
+        aruco_dictionary="DICT_4X4_50",
+        aruco_marker_id=0,
+        aruco_marker_size_mm=50.0,
+    )
+    loaded = load_camera_model(path)
+    assert loaded.image_size == (640, 480)
+    assert np.allclose(loaded.camera_matrix, original.camera_matrix)
+    assert loaded.dist_coeffs.shape == (1, 5)
+    assert loaded.aruco_marker_size_mm == 50.0
+    assert loaded.aruco_marker_id == 0
 
 
 # --- dimensional measurement ------------------------------------------------
@@ -174,15 +210,19 @@ def test_tolerances_pass_and_fail():
 
     loose = check_tolerances(
         measured,
-        {"width": {"nominal": 20.0, "tolerance": 0.5}, "height": {"nominal": 12.0, "tolerance": 0.5}},
+        {
+            "width": {"target_mm": 20.0, "tolerance_mm": 0.5},
+            "height": {"target_mm": 12.0, "tolerance_mm": 0.5},
+        },
     )
     assert loose.passed
     assert loose.failures == []
 
-    tight = check_tolerances(measured, {"width": {"nominal": 25.0, "tolerance": 0.5}})
+    tight = check_tolerances(measured, {"width": {"target_mm": 25.0, "tolerance_mm": 0.5}})
     assert not tight.passed
     failure = tight.failures[0]
     assert failure.name == "width"
+    assert failure.target_mm == 25.0
     assert failure.error_mm == pytest.approx(measured.width_mm - 25.0)
     assert failure.error_mm < 0
 
@@ -190,10 +230,16 @@ def test_tolerances_pass_and_fail():
 def test_tolerance_negative_is_rejected():
     measured = measure_part(rectangle_image(), SCALE)
     with pytest.raises(ValueError):
-        check_tolerances(measured, {"width": {"nominal": 20.0, "tolerance": -1.0}})
+        check_tolerances(measured, {"width": {"target_mm": 20.0, "tolerance_mm": -1.0}})
+
+
+def test_tolerance_needs_target_and_tolerance():
+    measured = measure_part(rectangle_image(), SCALE)
+    with pytest.raises(KeyError):
+        check_tolerances(measured, {"width": {"nominal": 20.0, "tolerance": 0.5}})
 
 
 def test_unknown_feature_is_rejected():
     measured = measure_part(rectangle_image(), SCALE)
     with pytest.raises(KeyError):
-        check_tolerances(measured, {"diagonal": {"nominal": 10.0, "tolerance": 0.1}})
+        check_tolerances(measured, {"diagonal": {"target_mm": 10.0, "tolerance_mm": 0.1}})

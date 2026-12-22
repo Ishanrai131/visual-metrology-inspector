@@ -72,54 +72,77 @@ python -m edge.pipeline --source data/sample_parts/defective_part.jpg \
 
 `PYTHONPATH=src` is set by the editable install (or by the Docker image).
 
-## How a frame is processed
+## Phase 2: camera calibration and spatial scale
 
-### 1. Lens undistortion (`src/edge/calibration.py`)
+### 1. Camera calibration (`src/edge/calibration.py`)
 
-`load_camera_model()` reads `configs/camera_matrix.yaml`. `undistort()` removes
-radial and tangential distortion and crops the black border, so one pixel has
-the same physical size everywhere in the image.
+1. Write the printable targets:
 
-The file ships with placeholder intrinsics for a 1280x720 camera. Replace them
-with your own calibration from a checkerboard:
+   ```bash
+   python -m edge.calibration targets
+   ```
 
-```python
-from pathlib import Path
-from edge.calibration import calibrate_from_checkerboard
+   This writes `data/targets/checkerboard_9x6_25mm.png` (9x6 inner corners,
+   25 mm squares) and `data/targets/aruco_dict_4x4_50_0_50mm.png` (50 mm
+   marker). Print both at 100% scale, not fit-to-page. Check the square size
+   with a ruler.
 
-paths = sorted(Path("data/calibration_boards").glob("*.jpg"))
-rms, camera_matrix, dist_coeffs = calibrate_from_checkerboard(
-    paths, pattern_size=(9, 6), square_size_mm=25.0
-)
-print("RMS reprojection error (px):", rms)
-print(camera_matrix.tolist())
-print(dist_coeffs.ravel().tolist())
+2. Take 15 to 20 photos of the checkerboard from different angles and
+   distances. Put them in `data/calibration_boards/`.
+
+3. Run the calibration:
+
+   ```bash
+   python -m edge.calibration calibrate
+   ```
+
+   The command runs `cv2.findChessboardCorners`, `cv2.cornerSubPix` and
+   `cv2.calibrateCamera`, then writes `configs/camera_matrix.yaml` with
+   `image_size`, `camera_matrix`, `dist_coeffs` and the ArUco settings. Use
+   `--pattern-cols`, `--pattern-rows`, `--square-mm` if your board differs.
+   Check the printed RMS reprojection error. Below 1 px is good.
+
+`load_camera_model()` reads the saved file. `undistort()` removes radial and
+tangential distortion and crops the black border, so one pixel has the same
+physical size everywhere in the image.
+
+### 2. Dynamic scale from an ArUco marker
+
+Place the printed marker (DICT_4X4_50, ID 0, side 50.0 mm, perimeter 200.0 mm)
+flat on the inspection surface next to the part. `measure_scale()` detects it
+with `cv2.aruco.ArucoDetector` and uses the marker perimeter:
+
+```
+pixels_per_mm = marker_perimeter_px / (4 * marker_size_mm)
 ```
 
-### 2. Pixel-to-millimetre scale (ArUco)
+For the 50 mm marker the real perimeter is 200 mm. The scale refreshes every
+`--calibration-interval` frames (default 30), so a change in camera height is
+corrected without touching the config. Check the scale of one photo:
 
-Print an ArUco marker (default `DICT_4X4_50`, ID 0) of a known side length and
-fix it in the same plane as the part. `measure_scale()` detects the marker and
-returns `pixels_per_mm = marker_side_px / marker_size_mm`. The pipeline
-refreshes the scale every `--calibration-interval` frames (default 30). Pass
-`--pixels-per-mm` to use a fixed scale.
+```bash
+python -m edge.calibration scale --image data/sample_parts/part_with_marker.jpg
+```
+
+Pass `--pixels-per-mm` to use a fixed scale instead.
 
 ### 3. Sub-pixel metrology (`src/edge/metrology.py`)
 
-- Canny edges on the smoothed grey image, closed with a small morphology
-  kernel.
-- The largest closed contour is the part outline; it is reduced to a convex
-  quadrilateral.
-- `cv2.cornerSubPix` refines each corner to sub-pixel accuracy.
+- Gaussian blur and `cv2.Canny` edges on the grey image, then a morphological
+  close (`cv2.morphologyEx`) to connect the edges of each boundary.
+- The largest closed `cv2.findContours` outline is the part.
+- `cv2.minAreaRect` fits the minimum-area bounding box to the outline; its
+  four corners are refined with `cv2.cornerSubPix`.
 - Width (long axis), height, area and angle are computed from the refined
-  corners and scaled to millimetres.
+  corners and divided by `pixels_per_mm`.
 
-`check_tolerances()` compares each measured feature with `configs/thresholds.yaml`:
+`check_tolerances()` flags a Dimensional Fail when a measurement is outside
+`target_mm +/- tolerance_mm` from `configs/thresholds.yaml`:
 
 ```yaml
 features:
-  width:  {nominal: 40.0, tolerance: 0.5}
-  height: {nominal: 30.0, tolerance: 0.5}
+  width:  {target_mm: 40.0, tolerance_mm: 0.5}
+  height: {target_mm: 30.0, tolerance_mm: 0.5}
 ```
 
 ### 4. Surface anomaly detection (`src/edge/anomaly_detector.py`)
@@ -211,9 +234,10 @@ docker run --rm -v "$PWD/reports:/app/reports" \
 pytest -q
 ```
 
-`tests/test_metrology.py` covers the pixel-to-millimetre conversions,
-the ArUco scale measurement, rectangle measurement on synthetic images
-(including a rotated part) and the tolerance checks.
+`tests/test_metrology.py` covers the pixel-to-millimetre conversions, the
+perimeter-based ArUco scale, the printable targets, saving and loading the
+camera model, rectangle measurement on synthetic images (including a rotated
+part) and the tolerance checks.
 
 `.github/workflows/ci.yml` runs pytest on Python 3.11 and then checks that the
 Dockerfile builds, on every push to `main` and every pull request.
@@ -221,6 +245,7 @@ Dockerfile builds, on every push to `main` and every pull request.
 ## Roadmap
 
 - [x] Phase 1: repository structure, edge core, cloud client, CI and Docker
+- [x] Phase 2: camera calibration CLI, ArUco perimeter scale, minAreaRect metrology
 - [ ] Training and export of the anomaly model (ONNX)
 - [ ] End-to-end cloud demo with real AWS resources
 - [ ] Camera calibration sample data
