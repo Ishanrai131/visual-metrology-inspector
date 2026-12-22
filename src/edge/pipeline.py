@@ -10,8 +10,9 @@ One frame goes through these steps:
    ONNX model (optional): 0..1 score, heat map and defect mask.
 5. Blend the heat map onto the frame with cv2.addWeighted, annotate and show
    PASS or FAIL.
-6. On FAIL: save the annotated image locally and upload it to S3. The S3
-   upload triggers the AWS Lambda that writes DynamoDB and fires the alert.
+6. On FAIL only: encode the annotated frame in memory (cv2.imencode), save it
+   locally and upload it to S3 with the telemetry metadata. The S3 upload
+   triggers the AWS Lambda that writes DynamoDB and sends the alert.
 
 Usage::
 
@@ -63,8 +64,19 @@ class InspectionResult:
     measurements_mm: Dict[str, float]
     anomaly_score: Optional[float]
     pixels_per_mm: float
+    defect_type: str = "none"  # dimensional | surface | dimensional+surface | none
     image_key: Optional[str] = None
     image_path: Optional[str] = None
+
+
+def defect_type(dimensional_fail: bool, surface_fail: bool) -> str:
+    """Short label for cloud telemetry: dimensional, surface, both, or none."""
+    parts = []
+    if dimensional_fail:
+        parts.append("dimensional")
+    if surface_fail:
+        parts.append("surface")
+    return "+".join(parts) if parts else "none"
 
 
 def load_thresholds(path: Union[str, Path]) -> Dict[str, Any]:
@@ -208,14 +220,18 @@ class Inspector:
             crop, heatmap_box = crop_part(frame, measurements.corners_px, self.part_margin)
             anomaly = self.detector.score(crop)
 
+        dimensional_fail = bool(self.fail_on_dimensional and report.failures)
+        surface_fail = bool(
+            anomaly is not None and self.fail_on_anomaly and anomaly.is_defect
+        )
         reasons: List[str] = []
-        if self.fail_on_dimensional:
+        if dimensional_fail:
             for result in report.failures:
                 reasons.append(
                     f"{result.name} {result.measured_mm:.2f} mm outside "
                     f"{result.target_mm:.2f} +/- {result.tolerance_mm:.2f} mm"
                 )
-        if anomaly is not None and self.fail_on_anomaly and anomaly.is_defect:
+        if surface_fail:
             reasons.append(
                 f"surface anomaly score {anomaly.score:.3f} >= {self.detector.score_threshold:.3f}"
             )
@@ -231,6 +247,7 @@ class Inspector:
             measurements_mm=measurements.values_mm(),
             anomaly_score=anomaly.score if anomaly is not None else None,
             pixels_per_mm=pixels_per_mm,
+            defect_type=defect_type(dimensional_fail, surface_fail),
         )
         annotated = annotate(
             frame,
@@ -242,6 +259,7 @@ class Inspector:
             heatmap_alpha=self.heatmap_alpha,
         )
 
+        # Only FAIL frames are saved and uploaded; PASS frames stay local.
         if not passed:
             self._report_failure(result, annotated)
         return result, annotated
@@ -265,6 +283,7 @@ class Inspector:
                 inspection_id=result.inspection_id,
                 part_id=result.part_id,
                 timestamp=result.timestamp,
+                defect_type=result.defect_type,
                 width_mm=result.measurements_mm.get("width", 0.0),
                 height_mm=result.measurements_mm.get("height", 0.0),
                 area_mm2=result.measurements_mm.get("area", 0.0),
