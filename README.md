@@ -18,19 +18,19 @@ telemetry to DynamoDB and sends an SNS and/or Slack alert.
 
 ![Inspection demo: a good part passes, an out-of-spec scratched part fails and uploads](docs/demo.gif)
 
-*10-second run of `src/edge/pipeline.py` on synthetic frames: a 40 x 30 mm part
-passes (green outline, mm readout), then a 43 x 30 mm part with a scratch fails
-(red outline, heat map on the scratch, dimensional + surface reasons). The
-terminal panel shows the pipeline log: the annotated JPEG is encoded with
-`cv2.imencode`, uploaded to S3 with metadata `measured_mm=43.09x30.09`,
-`defect_type=dimensional+surface`, `anomaly_score=0.816`, and the PASS part
-makes no upload.*
+*Two still frames (5 seconds each) of `src/edge/pipeline.py` on synthetic
+frames: a 40 x 30 mm part passes (green outline, mm readout), then a 43 x
+30 mm part with a scratch fails (red outline, heat map on the scratch,
+dimensional + surface reasons). The terminal panel shows the pipeline log:
+the annotated JPEG is encoded with `cv2.imencode`, uploaded to S3 with
+metadata `measured_mm=43.09x30.09`, `defect_type=dimensional+surface`,
+`anomaly_score=0.816`, and the PASS part makes no upload.*
 
 The demo has no camera and no AWS account. The ONNX scratch detector is a
 small synthetic model built by `scripts/make_demo.py`, and the S3 client is a
 local stub that records the `put_object` call and logs it. The pipeline,
-metrology, detector and cloud client code is the real code. Rebuild the GIF
-with `python scripts/make_demo.py`.
+metrology, detector and cloud client code is the real code. The GIF shows two
+still frames, not a live recording. Rebuild it with `python scripts/make_demo.py`.
 
 ## Architecture
 
@@ -95,7 +95,7 @@ visual-metrology-inspector/
 │   ├── calibration_boards/        checkerboard images for camera calibration
 │   └── sample_parts/              good and defective part images / videos
 ├── docs/
-│   ├── demo.gif                   README demo recording (built by scripts/make_demo.py)
+│   ├── demo.gif                   README demo: two still frames (built by scripts/make_demo.py)
 │   ├── architecture.svg           architecture diagram for the README
 │   └── architecture.excalidraw    editable Excalidraw source of the diagram
 ├── src/
@@ -218,6 +218,7 @@ direct script entrypoint.
    `cv2.calibrateCamera`, then writes `configs/camera_matrix.yaml` with
    `image_size`, `camera_matrix`, `dist_coeffs` and the ArUco settings. Use
    `--pattern-cols`, `--pattern-rows`, `--square-mm` if your board differs.
+
    Check the printed RMS reprojection error. Below 1 px is good.
 
 `load_camera_model()` reads the saved file. `undistort()` removes radial and
