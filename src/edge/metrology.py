@@ -2,13 +2,15 @@
 
 Steps:
 
-1. Canny edges on the smoothed grey image.
+1. Gaussian blur and Canny edges on the grey image.
 2. A small morphological close connects the two sides of each boundary.
 3. The largest closed contour is taken as the part outline.
-4. The outline is reduced to a convex quadrilateral and its corners are
-   refined to sub-pixel accuracy with ``cv2.cornerSubPix``.
-5. Width, height and area are computed from the refined corners and scaled
-   with the pixel-to-millimetre scale.
+4. A minimum-area bounding box (``cv2.minAreaRect``) is fitted to the
+   contour; its four corners are refined to sub-pixel accuracy with
+   ``cv2.cornerSubPix``.
+5. Width, height and area are computed from the refined box corners and
+   divided by the pixel-to-millimetre scale.
+6. A feature fails when it is outside ``target_mm +/- tolerance_mm``.
 """
 from __future__ import annotations
 
@@ -52,11 +54,11 @@ class FeatureResult:
     """Result of one tolerance check."""
 
     name: str
-    nominal_mm: float
+    target_mm: float
     tolerance_mm: float
     measured_mm: float
-    error_mm: float
-    passed: bool
+    error_mm: float  # measured_mm - target_mm
+    passed: bool  # abs(error_mm) <= tolerance_mm
 
 
 @dataclass(frozen=True)
@@ -116,15 +118,8 @@ def find_part_outline(gray: np.ndarray, min_area_px: float = 200.0) -> np.ndarra
 
     contour = max(contours, key=cv2.contourArea)
     hull = cv2.convexHull(contour)
-    perimeter = cv2.arcLength(hull, True)
-    polygon = cv2.approxPolyDP(hull, 0.02 * perimeter, True).reshape(-1, 2)
-
-    if len(polygon) != 4:
-        # Not a clean quadrilateral: use the minimum-area rotated rectangle.
-        box = cv2.boxPoints(cv2.minAreaRect(hull))
-        polygon = np.asarray(box, dtype=np.float64).reshape(-1, 2)
-
-    return refine_corners(gray, polygon)
+    box = cv2.boxPoints(cv2.minAreaRect(hull))
+    return refine_corners(gray, np.asarray(box, dtype=np.float64))
 
 
 def measure_part(
@@ -172,7 +167,7 @@ def check_tolerances(
     measurements: PartMeasurements,
     tolerances: Mapping[str, Mapping[str, float]],
 ) -> ToleranceReport:
-    """Compare measured features with nominal values and tolerances (mm)."""
+    """Compare measured features with target values and tolerances (mm)."""
     measured = measurements.values_mm()
     results: List[FeatureResult] = []
 
@@ -181,16 +176,18 @@ def check_tolerances(
             raise KeyError(
                 f"unknown feature {name!r}; known features: {sorted(measured)}"
             )
-        nominal = float(spec["nominal"])
-        tolerance = float(spec["tolerance"])
+        if "target_mm" not in spec or "tolerance_mm" not in spec:
+            raise KeyError(f"feature {name!r} needs 'target_mm' and 'tolerance_mm'")
+        target = float(spec["target_mm"])
+        tolerance = float(spec["tolerance_mm"])
         if tolerance < 0:
             raise ValueError(f"tolerance for {name!r} must not be negative")
         value = measured[name]
-        error = value - nominal
+        error = value - target
         results.append(
             FeatureResult(
                 name=name,
-                nominal_mm=nominal,
+                target_mm=target,
                 tolerance_mm=tolerance,
                 measured_mm=value,
                 error_mm=error,

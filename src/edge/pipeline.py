@@ -87,7 +87,7 @@ def annotate(
     for result in report.failures:
         lines.append(
             f"{result.name}: {result.measured_mm:.2f} mm "
-            f"(nom {result.nominal_mm:.2f} +/- {result.tolerance_mm:.2f})"
+            f"(target {result.target_mm:.2f} +/- {result.tolerance_mm:.2f})"
         )
     if anomaly is not None:
         lines.append(f"anomaly score {anomaly.score:.3f}")
@@ -162,7 +162,7 @@ class Inspector:
             for result in report.failures:
                 reasons.append(
                     f"{result.name} {result.measured_mm:.2f} mm outside "
-                    f"{result.nominal_mm:.2f} +/- {result.tolerance_mm:.2f} mm"
+                    f"{result.target_mm:.2f} +/- {result.tolerance_mm:.2f} mm"
                 )
         if anomaly is not None and self.fail_on_anomaly and anomaly.is_defect:
             reasons.append(
