@@ -18,8 +18,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Training on a GPU machine or Google Colab (not needed on the edge device):
+train = ["anomalib>=2.0", "onnx>=1.15", "onnxruntime>=1.16", "onnxscript"]
 patchcore = ["torch>=2.0", "torchvision>=0.15"]
-dev = ["pytest>=7.0"]
+dev = ["pytest>=7.0", "onnx>=1.15"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
