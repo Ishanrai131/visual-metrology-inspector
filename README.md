@@ -7,7 +7,7 @@ The edge layer captures frames, removes lens distortion, scales pixels to
 millimetres with an ArUco marker, measures the part to sub-pixel accuracy and
 scores surface anomalies with an ONNX / PatchCore model. Parts that fail go to
 the cloud: the annotated image lands in S3, and an AWS Lambda writes the
-telemetry to DynamoDB and fires an SNS alert.
+telemetry to DynamoDB and sends an SNS and/or Slack alert.
 
 ```
  Camera ──▶ Edge (Docker: OpenCV + ONNX Runtime)
@@ -15,11 +15,11 @@ telemetry to DynamoDB and fires an SNS alert.
               │
               ├─ PASS ─▶ green overlay, nothing leaves the device
               │
-              └─ FAIL ─▶ annotated JPEG + heat map + telemetry ─▶ S3 (defects/)
-                                                                │ ObjectCreated
-                                                                ▼
-                                                     Lambda ─▶ DynamoDB telemetry
-                                                            └─▶ SNS alert
+              └─ FAIL ─▶ annotated JPEG + heat map + telemetry metadata ─▶ S3 (defects/)
+                                                                          │ ObjectCreated
+                                                                          ▼
+                                                               Lambda ─▶ DynamoDB InspectionTelemetry
+                                                                      └─▶ SNS / Slack alert
 ```
 
 ## Repository layout
@@ -42,15 +42,20 @@ visual-metrology-inspector/
 │   └── cloud/
 │       └── aws_client.py          boto3 S3 uploader and telemetry metadata
 ├── infrastructure/
-│   ├── lambda_function.py         Lambda handler triggered by an S3 upload
-│   └── iam_policy.json            least-privilege IAM permissions
-├── scripts/train_anomalib.py      anomalib training + ONNX export + calibration
+│   ├── lambda_function.py         Lambda handler: DynamoDB record + SNS/Slack alert
+│   ├── template.yaml              CloudFormation: bucket, table, Lambda, IAM, SNS
+│   └── iam_policy.json            least-privilege edge policy (standalone JSON)
+├── scripts/
+│   ├── train_anomalib.py          anomalib training + ONNX export + calibration
+│   └── deploy_aws.sh              deploy the Phase 4 stack and Lambda code
 ├── notebooks/
 │   └── colab_train_anomalib.ipynb Google Colab: train and download the model
 ├── tests/
 │   ├── test_metrology.py          pixel-to-mm math, ArUco, dimensions
 │   ├── test_anomaly_detector.py   ONNX score, heat map and mask
-│   └── test_pipeline.py           crop, heat map overlay, inspection loop
+│   ├── test_pipeline.py           crop, heat map overlay, inspection loop
+│   ├── test_aws_client.py         S3 upload, metadata, FAIL-only rule
+│   └── test_lambda.py             DynamoDB record, SNS and Slack alerts
 ├── Dockerfile
 ├── requirements.txt
 └── README.md
@@ -206,51 +211,82 @@ blends it into the frame region with `cv2.addWeighted` (strength
 clean pixels keep their value. The part outline, dimensions, anomaly score and
 the PASS/FAIL verdict are drawn on top.
 
-`Inspector.process_frame()` decides PASS or FAIL. On FAIL the annotated JPEG
-is saved to `reports/defects/` and uploaded to S3 (if `AWS_S3_BUCKET` is set).
-A failed network upload is logged and never stops the live loop.
+## Phase 4: event-driven AWS telemetry
 
-## Cloud reporting
+Only FAIL frames leave the edge (a dimensional out-of-spec result, a surface
+anomaly above the threshold, or both). PASS frames are never uploaded.
 
-### Edge side (`src/cloud/aws_client.py`)
+### AWS resources (`infrastructure/template.yaml`)
 
-Environment variables:
+| Resource | Setting |
+| --- | --- |
+| S3 bucket `metrology-defect-captures-<your-name>` | private, AES256, lifecycle rule expires `defects/` after 30 days, `ObjectCreated:*` notification |
+| DynamoDB `InspectionTelemetry` | on-demand; partition key `part_id` (S), sort key `timestamp` (S) |
+| Lambda `visual-metrology-defect-handler` | Python 3.12, writes one record per capture, sends alerts |
+| SNS topic `visual-metrology-defect-alerts` | email subscription when `ALERT_EMAIL` is set |
+| IAM role `visual-metrology-lambda-role` | `s3:GetObject` on `defects/*`, `dynamodb:PutItem` on the table, `sns:Publish` on the topic, own logs |
+| IAM user `visual-metrology-edge` | `s3:PutObject` on `defects/*` and `dynamodb:PutItem` on the table only |
+
+Deploy (needs AWS CLI v2 with admin credentials):
+
+```bash
+BUCKET_NAME=metrology-defect-captures-yourname \
+ALERT_EMAIL=you@example.com \
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/... \
+./scripts/deploy_aws.sh
+```
+
+The script builds `build/lambda.zip`, deploys the CloudFormation stack,
+uploads `infrastructure/lambda_function.py` with `update-function-code`, and
+prints the outputs. `infrastructure/iam_policy.json` is the same edge policy
+as standalone JSON, for a user or role created by hand.
+
+Edge environment variables:
 
 | Variable | Meaning |
 | --- | --- |
-| `AWS_S3_BUCKET` | target bucket (required to enable cloud reporting) |
+| `AWS_S3_BUCKET` | bucket name; cloud reporting is off when unset |
 | `AWS_REGION` | AWS region |
 | `AWS_DEFECT_PREFIX` | key prefix, default `defects/` |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | or use `~/.aws/credentials` / an instance role |
-
-`AwsCloudClient.upload_defect_image()` puts the JPEG at
-`<prefix>/<YYYY>/<MM>/<DD>/<part_id>/<inspection_id>.jpg`. The telemetry
-(width, height, area, anomaly score, reasons, scale) is attached as S3 object
-metadata, so the upload stays one atomic request.
-
-### Cloud side (`infrastructure/lambda_function.py`)
-
-The Lambda runs on an S3 `ObjectCreated` notification filtered to `defects/`.
-It reads the object metadata, writes one item to DynamoDB (partition key
-`inspection_id`) and publishes a JSON alert to SNS.
-
-Setup outline:
-
-1. Create a bucket, for example `my-defect-reports`.
-2. Create a DynamoDB table `defect-inspections`, partition key `inspection_id` (string).
-3. Create an SNS topic `defect-alerts` and subscribe your email or chat hook.
-4. Deploy the Lambda (Python 3.11, handler `lambda_function.handler`) with
-   environment variables `TABLE_NAME=defect-inspections` and
-   `SNS_TOPIC_ARN=<topic arn>`.
-5. Attach `infrastructure/iam_policy.json` after you replace
-   `YOUR_BUCKET_NAME`, `YOUR_REGION`, `YOUR_ACCOUNT_ID`, `YOUR_TABLE_NAME`,
-   `YOUR_TOPIC_NAME` and `YOUR_FUNCTION_NAME`. The policy only allows: put and
-   read under `defects/`, put to the one table, publish to the one topic, and
-   write the function's own logs.
-6. Add an S3 event notification: all `ObjectCreated` events, prefix `defects/`,
-   target the Lambda.
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | access key of `visual-metrology-edge`, or use `~/.aws/credentials` |
 
 No AWS credentials are stored in this repository.
+
+### Edge upload (`src/cloud/aws_client.py`)
+
+On a FAIL frame the pipeline encodes the annotated frame (red outline, mm
+measurements, heat map, verdict) in memory with `cv2.imencode(".jpg", frame)`
+and calls `AwsCloudClient.upload_defect_image()`. The object goes to
+`defects/<YYYY>/<MM>/<DD>/<part_id>/<inspection_id>.jpg` with the telemetry as
+S3 object metadata:
+
+| Metadata key | Example |
+| --- | --- |
+| `measured_mm` | `20.09x12.09` (width x height in mm) |
+| `defect_type` | `dimensional`, `surface`, `dimensional+surface` or `none` |
+| `anomaly_score` | `0.9100`, or empty when no anomaly model ran |
+| `part_id`, `timestamp`, `inspection_id`, `status` | `bracket-07`, ISO-8601 UTC, id, `FAIL` |
+| `width_mm`, `height_mm`, `area_mm2`, `pixels_per_mm`, `reasons` | full numbers and the failure reasons |
+
+A non-FAIL status is rejected by the client. A failed upload is logged and
+never stops the live loop.
+
+### Serverless processing (`infrastructure/lambda_function.py`)
+
+The S3 `ObjectCreated:*` trigger (prefix `defects/`) invokes the Lambda. For
+each capture it:
+
+1. reads the object metadata (`head_object`),
+2. writes one DynamoDB item keyed by `part_id` + `timestamp` with
+   `inspection_id`, `status`, `defect_type`, `measured_mm`, `anomaly_score`,
+   `measurements_mm` `{width, height, area}`, `pixels_per_mm`, `reasons`,
+   `image_bucket`, `image_key`, `image_bytes`, `recorded_at`,
+3. sends an alert with the part, measured mm, score, reasons and S3 path:
+   SNS when `SNS_TOPIC_ARN` is set, Slack incoming webhook when
+   `SLACK_WEBHOOK_URL` is set (both when both are set).
+
+An alert failure is logged and does not block the DynamoDB record. Other keys
+and non-image files are skipped.
 
 ## Docker
 
@@ -267,7 +303,7 @@ To enable cloud reporting, pass the environment variables and credentials:
 
 ```bash
 docker run --rm -v "$PWD/reports:/app/reports" \
-    -e AWS_S3_BUCKET=my-defect-reports -e AWS_REGION=eu-west-1 \
+    -e AWS_S3_BUCKET=metrology-defect-captures-yourname -e AWS_REGION=eu-west-1 \
     -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
     visual-metrology-inspector --source 0 --no-display
 ```
@@ -278,23 +314,27 @@ docker run --rm -v "$PWD/reports:/app/reports" \
 pytest -q
 ```
 
-`tests/test_metrology.py` covers the pixel-to-millimetre conversions, the
-perimeter-based ArUco scale, the printable targets, saving and loading the
-camera model, rectangle measurement on synthetic images (including a rotated
-part) and the tolerance checks. `tests/test_anomaly_detector.py` runs a small
-constant-output ONNX graph through `OnnxAnomalyDetector` to check the 0..1
-score, the heat map and the mask. `tests/test_pipeline.py` checks the part
-crop, the `cv2.addWeighted` heat map overlay and the full inspection loop with
-a fake detector. CI also installs `onnx` for these tests.
+- `tests/test_metrology.py`: pixel-to-millimetre conversions, perimeter-based
+  ArUco scale, printable targets, camera model save/load, measurement of
+  synthetic parts and tolerance checks.
+- `tests/test_anomaly_detector.py`: a constant-output ONNX graph checks the
+  0..1 score, the heat map and the mask.
+- `tests/test_pipeline.py`: part crop, `cv2.addWeighted` heat map overlay and
+  the inspection loop, including FAIL-only upload and defect types.
+- `tests/test_aws_client.py`: S3 upload call, metadata keys, non-FAIL rejection.
+- `tests/test_lambda.py`: DynamoDB record (part_id + timestamp), SNS publish,
+  Slack webhook, skip rules with fake AWS clients.
 
-`.github/workflows/ci.yml` runs pytest on Python 3.11 and then checks that the
-Dockerfile builds, on every push to `main` and every pull request.
+`.github/workflows/ci.yml` runs pytest on Python 3.11 (it also installs `onnx`
+for the detector tests) and then checks that the Dockerfile builds, on every
+push to `main` and every pull request.
 
 ## Roadmap
 
 - [x] Phase 1: repository structure, edge core, cloud client, CI and Docker
 - [x] Phase 2: camera calibration CLI, ArUco perimeter scale, minAreaRect metrology
 - [x] Phase 3: anomalib training/ONNX export script, crop inference, heat map overlay
+- [x] Phase 4: CloudFormation backend, FAIL-only upload with metadata, Lambda to DynamoDB + SNS/Slack
 - [ ] Real trained anomaly model checked in (needs dataset or part photos)
-- [ ] End-to-end cloud demo with real AWS resources
+- [ ] End-to-end cloud demo with real AWS resources (deploy the stack, run a FAIL capture)
 - [ ] Camera calibration sample data
