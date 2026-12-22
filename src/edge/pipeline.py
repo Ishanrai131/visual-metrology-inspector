@@ -6,8 +6,10 @@ One frame goes through these steps:
 2. Get the pixel-to-millimetre scale from the ArUco marker (cached, refreshed
    every ``--calibration-interval`` frames, or fixed with ``--pixels-per-mm``).
 3. Measure the part and check the dimensional tolerances.
-4. Score surface anomalies with the ONNX model (optional).
-5. Annotate the frame and show PASS or FAIL.
+4. Crop the part with its bounding box and score surface anomalies with the
+   ONNX model (optional): 0..1 score, heat map and defect mask.
+5. Blend the heat map onto the frame with cv2.addWeighted, annotate and show
+   PASS or FAIL.
 6. On FAIL: save the annotated image locally and upload it to S3. The S3
    upload triggers the AWS Lambda that writes DynamoDB and fires the alert.
 
@@ -24,19 +26,25 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
 import yaml
 
-from edge.anomaly_detector import AnomalyResult, DetectorConfig, OnnxAnomalyDetector
+from edge.anomaly_detector import (
+    AnomalyResult,
+    DetectorConfig,
+    OnnxAnomalyDetector,
+    detector_config_from_yaml,
+)
 from edge.calibration import CameraModel, load_camera_model, measure_scale, undistort
 from edge.metrology import (
     MeasurementError,
     PartMeasurements,
     ToleranceReport,
     check_tolerances,
+    crop_part,
     measure_part,
 )
 
@@ -67,15 +75,52 @@ def load_thresholds(path: Union[str, Path]) -> Dict[str, Any]:
     return data
 
 
+def overlay_heatmap(
+    frame: np.ndarray,
+    heatmap: np.ndarray,
+    box: Tuple[int, int, int, int],
+    alpha: float = 0.45,
+    min_weight: float = 0.2,
+) -> np.ndarray:
+    """Blend a 0..1 anomaly heat map onto frame[y:y+h, x:x+w] with cv2.addWeighted.
+
+    The blend is applied only where the heat map is at or above min_weight, so
+    clean pixels keep their original value. The frame is changed in place.
+    """
+    x, y, w, h = (int(v) for v in box)
+    frame_h, frame_w = frame.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(frame_w, x + w), min(frame_h, y + h)
+    if heatmap is None or x1 <= x0 or y1 <= y0:
+        return frame
+
+    region = frame[y0:y1, x0:x1]
+    grid = np.asarray(heatmap, dtype=np.float32)
+    grid = cv2.resize(grid, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
+    grid = np.clip(grid, 0.0, 1.0)
+    color = cv2.applyColorMap((grid * 255.0).astype(np.uint8), cv2.COLORMAP_JET)
+    blended = cv2.addWeighted(region, 1.0 - alpha, color, alpha, 0.0)
+
+    span = max(1e-6, 1.0 - min_weight)
+    strength = np.clip((grid - min_weight) / span, 0.0, 1.0)[..., None]
+    mixed = region.astype(np.float32) * (1.0 - strength) + blended.astype(np.float32) * strength
+    frame[y0:y1, x0:x1] = np.clip(mixed, 0, 255).astype(np.uint8)
+    return frame
+
+
 def annotate(
     frame: np.ndarray,
     measurements: PartMeasurements,
     report: ToleranceReport,
     anomaly: Optional[AnomalyResult],
     passed: bool,
+    heatmap_box: Optional[Tuple[int, int, int, int]] = None,
+    heatmap_alpha: float = 0.45,
 ) -> np.ndarray:
-    """Draw the part outline, dimensions and verdict on a copy of the frame."""
+    """Draw the heat map, part outline, dimensions and verdict on a copy of the frame."""
     out = frame.copy()
+    if anomaly is not None and anomaly.heatmap is not None and heatmap_box is not None:
+        overlay_heatmap(out, anomaly.heatmap, heatmap_box, alpha=heatmap_alpha)
     color = (60, 190, 60) if passed else (40, 40, 230)  # green / red (BGR)
     points = measurements.corners_px.astype(np.int32).reshape(-1, 1, 2)
     cv2.polylines(out, [points], True, color, 2)
@@ -120,6 +165,8 @@ class Inspector:
         self.min_area_mm2 = float(inspection.get("min_area_mm2", 0.0))
         self.fail_on_dimensional = bool(inspection.get("fail_on_dimensional", True))
         self.fail_on_anomaly = bool(inspection.get("fail_on_anomaly", True))
+        self.part_margin = float(inspection.get("part_margin", 0.05))
+        self.heatmap_alpha = float(inspection.get("heatmap_alpha", 0.45))
         self.detector = detector
         self.cloud = cloud
         self.part_id = part_id
@@ -155,7 +202,11 @@ class Inspector:
         report = (
             check_tolerances(measurements, self.features) if self.features else ToleranceReport([])
         )
-        anomaly = self.detector.score(frame) if self.detector is not None else None
+        anomaly = None
+        heatmap_box = None
+        if self.detector is not None:
+            crop, heatmap_box = crop_part(frame, measurements.corners_px, self.part_margin)
+            anomaly = self.detector.score(crop)
 
         reasons: List[str] = []
         if self.fail_on_dimensional:
@@ -181,7 +232,15 @@ class Inspector:
             anomaly_score=anomaly.score if anomaly is not None else None,
             pixels_per_mm=pixels_per_mm,
         )
-        annotated = annotate(frame, measurements, report, anomaly, passed)
+        annotated = annotate(
+            frame,
+            measurements,
+            report,
+            anomaly,
+            passed,
+            heatmap_box=heatmap_box,
+            heatmap_alpha=self.heatmap_alpha,
+        )
 
         if not passed:
             self._report_failure(result, annotated)
@@ -269,7 +328,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source", default="0", help="camera index, video path or image path")
     parser.add_argument("--camera-config", default="configs/camera_matrix.yaml")
     parser.add_argument("--thresholds", default="configs/thresholds.yaml")
-    parser.add_argument("--model", default=None, help="ONNX anomaly model (optional)")
+    parser.add_argument(
+        "--model", default=None, help="ONNX anomaly model (optional)"
+    )
+    parser.add_argument(
+        "--model-config",
+        default=None,
+        help="anomaly model config YAML (default: anomaly_config.yaml next to the model)",
+    )
     parser.add_argument("--pixels-per-mm", type=float, default=None, help="fixed scale, skip ArUco")
     parser.add_argument("--calibration-interval", type=int, default=30)
     parser.add_argument("--output-dir", default="reports/defects")
@@ -292,7 +358,15 @@ def main(argv: Optional[List[str]] = None) -> List[InspectionResult]:
     detector = None
     if args.model:
         score_threshold = float(thresholds.get("anomaly", {}).get("score_threshold", 0.5))
-        detector = OnnxAnomalyDetector(args.model, DetectorConfig(score_threshold=score_threshold))
+        config_path = Path(args.model_config) if args.model_config else Path(args.model).with_name(
+            "anomaly_config.yaml"
+        )
+        if config_path.is_file():
+            config = detector_config_from_yaml(config_path, score_threshold=score_threshold)
+        else:
+            logger.info("no model config at %s; using defaults", config_path)
+            config = DetectorConfig(score_threshold=score_threshold)
+        detector = OnnxAnomalyDetector(args.model, config)
 
     cloud = None
     if not args.no_cloud and os.environ.get("AWS_S3_BUCKET"):

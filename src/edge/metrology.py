@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Mapping
+from typing import Dict, List, Mapping, Tuple
 
 import cv2
 import numpy as np
@@ -120,6 +120,41 @@ def find_part_outline(gray: np.ndarray, min_area_px: float = 200.0) -> np.ndarra
     hull = cv2.convexHull(contour)
     box = cv2.boxPoints(cv2.minAreaRect(hull))
     return refine_corners(gray, np.asarray(box, dtype=np.float64))
+
+
+def part_bbox(
+    corners_px: np.ndarray,
+    image_shape: Tuple[int, ...],
+    margin: float = 0.0,
+) -> Tuple[int, int, int, int]:
+    """Axis-aligned bounding box (x, y, w, h) around the refined corners.
+
+    ``margin`` is a fraction of the box size added on each side (0.05 = 5%).
+    The box is clipped to the image size.
+    """
+    pts = np.asarray(corners_px, dtype=np.float64).reshape(-1, 2)
+    height, width = int(image_shape[0]), int(image_shape[1])
+    x_min, y_min = pts.min(axis=0)
+    x_max, y_max = pts.max(axis=0)
+    pad_x = (x_max - x_min) * float(margin)
+    pad_y = (y_max - y_min) * float(margin)
+    x0 = int(max(0, np.floor(x_min - pad_x)))
+    y0 = int(max(0, np.floor(y_min - pad_y)))
+    x1 = int(min(width, np.ceil(x_max + pad_x)))
+    y1 = int(min(height, np.ceil(y_max + pad_y)))
+    return x0, y0, max(0, x1 - x0), max(0, y1 - y0)
+
+
+def crop_part(
+    image: np.ndarray,
+    corners_px: np.ndarray,
+    margin: float = 0.0,
+) -> Tuple[np.ndarray, Tuple[int, int, int, int]]:
+    """Crop the inspected part from the image. Returns (crop, (x, y, w, h))."""
+    x, y, w, h = part_bbox(corners_px, image.shape[:2], margin)
+    if w <= 0 or h <= 0:
+        raise MeasurementError("empty part bounding box")
+    return image[y : y + h, x : x + w], (x, y, w, h)
 
 
 def measure_part(
