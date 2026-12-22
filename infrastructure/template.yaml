@@ -1,0 +1,199 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Visual Metrology Inspector - event-driven defect telemetry.
+  S3 bucket (30-day lifecycle) + S3 ObjectCreated -> Lambda -> DynamoDB
+  (InspectionTelemetry) + SNS/Slack alert + least-privilege edge user.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Globally unique bucket name, for example metrology-defect-captures-ishanrai
+  TableName:
+    Type: String
+    Default: InspectionTelemetry
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address subscribed to the SNS alert topic
+  SlackWebhookUrl:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Optional Slack incoming webhook URL for alerts
+  RetentionDays:
+    Type: Number
+    Default: 30
+    Description: Delete defect captures after this many days
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Resources:
+  # --- S3: defect captures, expires after RetentionDays (default 30) -------
+  DefectBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: AllowS3InvokeLambda
+    Properties:
+      BucketName: !Ref BucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireDefectCaptures
+            Status: Enabled
+            Prefix: defects/
+            ExpirationInDays: !Ref RetentionDays
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: "s3:ObjectCreated:*"
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: defects/
+            Function: !GetAtt DefectLambda.Arn
+
+  # --- DynamoDB: telemetry records, partition part_id + sort timestamp -----
+  TelemetryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: part_id
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: part_id
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+
+  # --- SNS alert topic ------------------------------------------------------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: visual-metrology-defect-alerts
+      DisplayName: Visual Metrology defect alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # --- Lambda role: read metadata, put one item, publish one topic, logs ---
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: visual-metrology-lambda-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: VisualMetrologyLambdaPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadDefectCaptureMetadata
+                Effect: Allow
+                Action: ["s3:GetObject"]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${BucketName}/defects/*"
+              - Sid: WriteInspectionTelemetry
+                Effect: Allow
+                Action: ["dynamodb:PutItem"]
+                Resource: !GetAtt TelemetryTable.Arn
+              - Sid: PublishDefectAlert
+                Effect: Allow
+                Action: ["sns:Publish"]
+                Resource: !Ref AlertTopic
+              - Sid: WriteLambdaLogs
+                Effect: Allow
+                Action: ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
+                # Static function name avoids a Lambda <-> role dependency loop.
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/visual-metrology-defect-handler:*"
+
+  # --- Lambda function (real code is uploaded by scripts/deploy_aws.sh) ----
+  DefectLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: visual-metrology-defect-handler
+      Runtime: python3.12
+      Handler: lambda_function.handler
+      Timeout: 10
+      MemorySize: 128
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TableName
+          SNS_TOPIC_ARN: !Ref AlertTopic
+          DEFECT_PREFIX: defects/
+          SLACK_WEBHOOK_URL: !Ref SlackWebhookUrl
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              # Placeholder. scripts/deploy_aws.sh replaces this with
+              # infrastructure/lambda_function.py (update-function-code).
+              return {"statusCode": 500, "body": "lambda code not uploaded yet"}
+
+  AllowS3InvokeLambda:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DefectLambda
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:s3:::${BucketName}"
+
+  # --- Edge IAM user: only PutObject on defects/ and PutItem on the table --
+  # (The Lambda path only needs s3:PutObject; dynamodb:PutItem is allowed for
+  # direct writes from the edge if you enable them.)
+  EdgeUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: visual-metrology-edge
+      Policies:
+        - PolicyName: VisualMetrologyEdgePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: UploadDefectCaptures
+                Effect: Allow
+                Action: ["s3:PutObject"]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${BucketName}/defects/*"
+              - Sid: WriteInspectionTelemetry
+                Effect: Allow
+                Action: ["dynamodb:PutItem"]
+                Resource: !GetAtt TelemetryTable.Arn
+
+Outputs:
+  BucketName:
+    Description: S3 bucket for defect captures (set AWS_S3_BUCKET to this)
+    Value: !Ref BucketName
+  TableName:
+    Description: DynamoDB table (part_id, timestamp)
+    Value: !Ref TableName
+  AlertTopicArn:
+    Description: SNS alert topic ARN
+    Value: !Ref AlertTopic
+  LambdaFunctionName:
+    Value: !Ref DefectLambda
+  EdgeUserName:
+    Description: IAM user for the edge device; create an access key for it
+    Value: !Ref EdgeUser

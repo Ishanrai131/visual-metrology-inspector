@@ -10,6 +10,7 @@ reports/
 models/*.onnx
 models/*.npz
 data/targets/
+build/
 
 # Sample data: keep folders, ignore large media
 data/calibration_boards/*
